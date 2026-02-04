@@ -79,7 +79,13 @@ from airflow.sdk.execution_time.comms import (
     _RequestFrame,
 )
 from airflow.sdk.execution_time.supervisor import WatchedSubprocess, make_buffered_socket_reader
-from airflow.triggers.base import BaseEventTrigger, BaseTrigger, DiscrimatedTriggerEvent, TriggerEvent
+from airflow.triggers.base import (
+    BaseEventTrigger,
+    BaseTrigger,
+    DiscrimatedTriggerEvent,
+    TriggerEvent,
+    TriggerTerminationReason,
+)
 from airflow.utils.helpers import log_filename_template_renderer
 from airflow.utils.log.logging_mixin import LoggingMixin
 from airflow.utils.session import provide_session
@@ -783,6 +789,7 @@ class TriggerDetails(TypedDict):
     is_watcher: bool
     name: str
     events: int
+    termination_reason: TriggerTerminationReason | None
 
 
 @attrs.define(kw_only=True)
@@ -1008,6 +1015,7 @@ class TriggerRunner:
                 "is_watcher": isinstance(trigger_instance, BaseEventTrigger),
                 "name": trigger_name,
                 "events": 0,
+                "termination_reason": None,
             }
 
     async def cancel_triggers(self):
@@ -1016,9 +1024,21 @@ class TriggerRunner:
 
         This allows the cleanup job to delete them.
         """
+        termination_reasons = {}
+        if self.to_cancel:
+            # Calculate cancellation reasons for all triggers being cancelled
+            cancel_trigger_ids = {trigger_id for trigger_id in self.to_cancel}
+            # Use a generic job_id if not available, since this is mainly for logic determination
+            job_id = self.job_id or 0
+            reasons = self.add_trigger_cancel_reasons(job_id, cancel_trigger_ids)
+            termination_reasons = dict(reasons)
+
         while self.to_cancel:
             trigger_id = self.to_cancel.popleft()
             if trigger_id in self.triggers:
+                # Add termination reason before cancelling
+                termination_reason = termination_reasons.get(trigger_id, TriggerTerminationReason.OTHER)
+                self.triggers[trigger_id]["termination_reason"] = termination_reason
                 # We only delete if it did not exit already
                 self.triggers[trigger_id]["task"].cancel()
             await asyncio.sleep(0)
@@ -1202,7 +1222,8 @@ class TriggerRunner:
             # allow triggers a chance to cleanup, either in that case or if
             # they exit cleanly. Exception from cleanup methods are ignored.
             with suppress(Exception):
-                await trigger.cleanup()
+                termination_reason = self.triggers[trigger_id].get("termination_reason", None)
+                await trigger.cleanup(termination_reason)
 
             await self.log.ainfo("trigger completed", name=name)
 
@@ -1215,3 +1236,25 @@ class TriggerRunner:
         if classpath not in self.trigger_cache:
             self.trigger_cache[classpath] = import_string(classpath)
         return self.trigger_cache[classpath]
+
+    @staticmethod
+    def add_trigger_cancel_reasons(
+        triggerer_id, cancel_trigger_ids: set[int]
+    ) -> list[tuple[int, TriggerTerminationReason]]:
+        """
+        Add trigger cancel reasons to give consumer more context.
+
+        Currently, we only distinguish between reassigned and other reasons.
+        """
+        # find out reassigned triggers
+        reassigned_trigger_ids = Trigger.get_reassigned_triggers(triggerer_id, cancel_trigger_ids)
+
+        other_reasons_trigger_ids = cancel_trigger_ids - reassigned_trigger_ids
+
+        reassigned_pairs = (
+            (trigger_id, TriggerTerminationReason.REASSIGNED) for trigger_id in reassigned_trigger_ids
+        )
+        other_reason_pairs = (
+            (trigger_id, TriggerTerminationReason.OTHER) for trigger_id in other_reasons_trigger_ids
+        )
+        return [*reassigned_pairs, *other_reason_pairs]

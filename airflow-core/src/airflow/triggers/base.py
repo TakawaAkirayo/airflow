@@ -21,6 +21,7 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
+from enum import Enum
 from typing import Annotated, Any
 
 import structlog
@@ -102,7 +103,7 @@ class BaseTrigger(abc.ABC, LoggingMixin):
         raise NotImplementedError("Triggers must implement run()")
         yield  # To convince Mypy this is an async iterator.
 
-    async def cleanup(self) -> None:
+    async def cleanup(self, termination_reason: "TriggerTerminationReason | None" = None) -> None:
         """
         Cleanup the trigger.
 
@@ -114,6 +115,8 @@ class BaseTrigger(abc.ABC, LoggingMixin):
         are ignored, so if you would like to be able to debug them and be notified
         that cleanup method failed, you should wrap your code with try/except block
         and handle it appropriately (in async-compatible way).
+
+        :param termination_reason: The reason why this trigger is being terminated.
         """
 
     @staticmethod
@@ -235,3 +238,13 @@ DiscrimatedTriggerEvent = Annotated[
     | Annotated[TaskSkippedEvent, Tag(TaskInstanceState.SKIPPED)],
     Discriminator(trigger_event_discriminator),
 ]
+
+
+class TriggerTerminationReason(Enum):
+    """Reason for terminating a trigger."""
+
+    REASSIGNED = "reassigned"
+    """When current running trigger already been assigned to run in another triggerer."""
+
+    OTHER = "other"
+    """For all other termination reasons."""

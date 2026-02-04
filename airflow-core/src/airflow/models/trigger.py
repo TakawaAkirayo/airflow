@@ -450,6 +450,23 @@ class Trigger(Base):
 
         return result
 
+    @classmethod
+    @provide_session
+    def get_reassigned_triggers(
+        cls, triggerer_id: int, local_trigger_ids: set[int], session: Session = NEW_SESSION
+    ) -> set[int]:
+        """
+        Get the triggers that reassigned to other triggerers.
+
+        :param triggerer_id: Current triggerer's id.
+        :param local_trigger_ids: The ids of triggers that running in this triggerer.
+        :param session: The database session
+        """
+        reassigned_trigger_ids = session.scalars(
+            select(cls.id).where(cls.triggerer_id != triggerer_id, cls.id.in_(local_trigger_ids))
+        )
+        return set(reassigned_trigger_ids)
+
 
 @singledispatch
 def handle_event_submit(event: TriggerEvent, *, task_instance: TaskInstance, session: Session) -> None:
